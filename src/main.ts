@@ -21,6 +21,8 @@ import { registerAutoLayoutOnMove } from "./canvas/auto-layout-on-move";
 import { registerNodeResizeHandler, syncWidthsAtSameDepth } from "./canvas/node-resize";
 import { createMindmapPdf } from "./export/pdf-export";
 import { PdfExportModal } from "./export/pdf-export-modal";
+import { createCanvasZip } from "./export/canvas-zip-export";
+import { CanvasZipExportModal } from "./export/canvas-zip-export-modal";
 import { registerBranchCollapse, BranchCollapseHandle } from "./canvas/branch-collapse";
 import { registerAutoResize, AutoResizeHandle, getEditorElements } from "./ui/auto-resize";
 import { OutlineView, OUTLINE_VIEW_TYPE } from "./ui/outline-view";
@@ -228,7 +230,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 				canvas.removeEdge(edge);
 				this.canvasApi.invalidateEdgeIndex();
 
-				if (this.settings.autoLayoutOnEdit) this.layoutEngine.layout(canvas);
+				if (this.settings.autoLayoutOnEdit) this.layoutEngine.layoutAffected(canvas, [parent.id]);
 				this.updateGroupBounds(canvas);
 				canvas.requestSave();
 			},
@@ -247,7 +249,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 				const wasEditing = node.isEditing;
 				this.preserveViewport(canvas, () => {
 					this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, node));
-					this.layoutEngine.layout(canvas);
+					this.layoutEngine.layoutAffected(canvas, [node.id]);
 					this.updateGroupBounds(canvas);
 				});
 				if (wasEditing) node.startEditing();
@@ -348,12 +350,10 @@ export default class CanvasMindMapPlugin extends Plugin {
 					.setIcon("circle-plus")
 					.onClick(() => this.createRootNode()));
 				menu.addItem((item) => item
-					.setTitle("Export as high-quality PDF")
+					.setTitle("Export")
 					.setIcon("file-down")
 					.setDisabled(canvas.nodes.size === 0)
-					.onClick(() => {
-						void this.exportMindmapPdf(canvas);
-					}));
+					.onClick((event) => this.showExportMenu(event, canvas)));
 			})
 		);
 
@@ -424,11 +424,9 @@ export default class CanvasMindMapPlugin extends Plugin {
 				}
 				if (this.isMindmapCanvas(canvas)) {
 					menu.addItem((item) => item
-						.setTitle("Export as high-quality PDF")
+						.setTitle("Export")
 						.setIcon("file-down")
-						.onClick(() => {
-							void this.exportMindmapPdf(canvas);
-						}));
+						.onClick((event) => this.showExportMenu(event, canvas)));
 				}
 			})
 		);
@@ -782,12 +780,15 @@ export default class CanvasMindMapPlugin extends Plugin {
 			this.canvasApi,
 			() => this.settings.dragToReparent && this.isMindmapCanvas(canvas),
 			(nodes, newParent) => {
-				let changed = false;
+				const affected = new Set<string>();
 				for (const node of nodes) {
-					changed = this.nodeOps.reparent(canvas, node, newParent) || changed;
+					const previous = this.canvasApi.getParentNode(canvas, node);
+					if (!this.nodeOps.reparent(canvas, node, newParent)) continue;
+					if (previous) affected.add(previous.id);
+					affected.add(newParent.id);
 				}
-				if (!changed) return;
-				if (this.settings.autoLayoutOnReparent) this.layoutEngine.layout(canvas);
+				if (!affected.size) return;
+				if (this.settings.autoLayoutOnReparent) this.layoutEngine.layoutAffected(canvas, affected);
 				this.updateGroupBounds(canvas);
 				this.branchCollapseHandle?.refresh();
 			}
@@ -800,7 +801,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 			this.canvasApi,
 			() => this.settings.autoLayoutOnEdit && this.isMindmapCanvas(canvas),
 			(parentIds) => {
-				if (parentIds.size > 0) this.layoutEngine.layout(canvas);
+				if (parentIds.size > 0) this.layoutEngine.layoutAffected(canvas, parentIds);
 				this.updateGroupBounds(canvas);
 				this.branchCollapseHandle?.refresh();
 			}
@@ -820,13 +821,13 @@ export default class CanvasMindMapPlugin extends Plugin {
 				}
 				const skipAnimationNodeIds = new Set(canvas.nodes.keys());
 				this.preserveViewport(canvas, () => {
-					this.layoutEngine.layout(canvas, skipAnimationNodeIds);
+					this.layoutEngine.layoutAffected(canvas, affectedNodes.keys(), skipAnimationNodeIds);
 				});
 				this.trackedRaf(canvas.wrapperEl.win, () => {
 					if (this.canvasApi.getActiveCanvas() !== canvas) return;
 					this.preserveViewport(canvas, () => {
 						this.resizeNodes(canvas, Array.from(affectedNodes.values()));
-						this.layoutEngine.layout(canvas, skipAnimationNodeIds);
+						this.layoutEngine.layoutAffected(canvas, affectedNodes.keys(), skipAnimationNodeIds);
 					});
 					this.updateGroupBounds(canvas);
 					this.branchCollapseHandle?.refresh();
@@ -981,7 +982,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 					while (root.parent) root = root.parent;
 					this.preserveViewport(canvas, () => {
 						this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, root.canvasNode));
-						if (this.settings.autoLayoutOnEdit) this.layoutEngine.layout(canvas);
+						if (this.settings.autoLayoutOnEdit) this.layoutEngine.layoutAffected(canvas, [root.canvasNode.id]);
 						this.updateGroupBounds(canvas);
 					});
 				});
@@ -1116,6 +1117,14 @@ export default class CanvasMindMapPlugin extends Plugin {
 					this.layoutEngine.layoutForest(c, groupId);
 					this.updateGroupBounds(c);
 				};
+				view.onNodeTextChange = (c, node, text) => {
+					node.setText(text);
+					c.requestSave();
+				};
+				view.onAddSibling = (c, node) => this.addOutlineSibling(c, node);
+				view.onAddChild = (c, node) => this.addOutlineChild(c, node);
+				view.onOutdent = (c, node) => this.outdentOutlineNode(c, node);
+				view.onDeleteEmpty = (c, node) => this.deleteOutlineNode(c, node);
 				view.refresh(canvas);
 			}
 		}
@@ -1262,13 +1271,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 	 */
 	private finalizeEdit(canvas: Canvas, node: CanvasNode): void {
 		if (this.settings.autoLayoutOnEdit) {
-			const forest = buildForest(canvas);
-			const treeNode = findTreeForNode(forest, node.id);
-			if (treeNode) {
-				let root = treeNode;
-				while (root.parent) root = root.parent;
-				this.layoutEngine.layout(canvas);
-			}
+			this.layoutEngine.layoutAffected(canvas, [node.id]);
 		}
 		this.updateGroupBounds(canvas);
 	}
@@ -1371,14 +1374,8 @@ export default class CanvasMindMapPlugin extends Plugin {
 	}
 
 	private finishInsertNode(canvas: Canvas, newNode: CanvasNode, nearNode: CanvasNode): void {
-		const forest = buildForest(canvas);
-		const treeNode = findTreeForNode(forest, nearNode.id);
-		if (treeNode) {
-			let root = treeNode;
-			while (root.parent) root = root.parent;
-			if (this.settings.autoLayout) {
-				this.layoutEngine.layout(canvas, new Set([newNode.id]));
-			}
+		if (this.settings.autoLayout) {
+			this.layoutEngine.layoutAffected(canvas, [nearNode.id], new Set([newNode.id]));
 		}
 		if (this.settings.autoColor && this.isMindmapCanvas(canvas)) {
 			this.branchColors.applyColors(canvas);
@@ -1591,7 +1588,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 		exportPdfBtn.addClass('cammvas-toggle-btn', 'cammvas-export-pdf-btn', 'clickable-icon');
 		this.registerDomEvent(exportPdfBtn, 'click', (event) => {
 			event.stopPropagation();
-			void this.exportMindmapPdf(canvas);
+			this.showExportMenu(event, canvas);
 		});
 		const layoutBtn = controls.createEl("button", { attr: { type: "button" } });
 		layoutBtn.addClass("cammvas-toggle-btn", "cammvas-layout-btn", "clickable-icon");
@@ -1673,18 +1670,56 @@ export default class CanvasMindMapPlugin extends Plugin {
 				this.updateGroupBounds(canvas);
 			}));
 		menu.addItem((item) => item
-			.setTitle("Export as high-quality PDF")
+			.setTitle("Export")
 			.setIcon("file-down")
 			.setDisabled(!isMindmap || canvas.nodes.size === 0)
-			.onClick(() => {
-				void this.exportMindmapPdf(canvas);
-			}));
+			.onClick((event) => this.showExportMenu(event, canvas)));
 		menu.addItem((item) => item
 			.setTitle("Open map outline")
 			.setIcon("list-tree")
 			.onClick(() => this.showOutline(canvas, true)));
 		const rect = anchor.getBoundingClientRect();
 		menu.showAtPosition({ x: rect.left, y: rect.bottom });
+	}
+
+	private addOutlineSibling(canvas: Canvas, node: CanvasNode): CanvasNode | null {
+		const sibling = this.nodeOps.addSibling(canvas, node);
+		if (!sibling) return null;
+		const parent = this.canvasApi.getParentNode(canvas, node);
+		if (parent) this.layoutEngine.layoutChildren(canvas, parent.id, new Set([sibling.id]));
+		this.finishOutlineMutation(canvas);
+		return sibling;
+	}
+
+	private addOutlineChild(canvas: Canvas, node: CanvasNode): CanvasNode | null {
+		const child = this.nodeOps.addChild(canvas, node);
+		if (!child) return null;
+		this.layoutEngine.layoutChildren(canvas, node.id, new Set([child.id]));
+		this.finishOutlineMutation(canvas);
+		return child;
+	}
+
+	private outdentOutlineNode(canvas: Canvas, node: CanvasNode): boolean {
+		const parent = this.canvasApi.getParentNode(canvas, node);
+		const grandparent = parent && this.canvasApi.getParentNode(canvas, parent);
+		if (!parent || !grandparent || !this.nodeOps.reparent(canvas, node, grandparent)) return false;
+		this.layoutEngine.layoutChildren(canvas, parent.id);
+		this.layoutEngine.layoutChildren(canvas, grandparent.id);
+		this.finishOutlineMutation(canvas);
+		return true;
+	}
+
+	private deleteOutlineNode(canvas: Canvas, node: CanvasNode): void {
+		const parent = this.nodeOps.deleteAndFocusParent(canvas, node);
+		if (parent) this.layoutEngine.layoutChildren(canvas, parent.id);
+		this.finishOutlineMutation(canvas);
+	}
+
+	private finishOutlineMutation(canvas: Canvas): void {
+		if (this.settings.autoColor) this.branchColors.applyColors(canvas);
+		this.updateGroupBounds(canvas);
+		canvas.requestSave();
+		this.refreshOutline(canvas);
 	}
 
 	private showBranchColorMenu(
@@ -1824,6 +1859,48 @@ export default class CanvasMindMapPlugin extends Plugin {
 		);
 	}
 
+	private showExportMenu(event: MouseEvent | KeyboardEvent, canvas: Canvas): void {
+		const menu = new Menu();
+		menu.addItem((item) => item
+			.setTitle("High-quality PDF")
+			.setIcon("file-text")
+			.onClick(() => this.exportMindmapPdf(canvas)));
+		menu.addItem((item) => item
+			.setTitle("Portable canvas zip")
+			.setIcon("package")
+			.onClick(() => this.exportCanvasZip(canvas)));
+		menu.showAtMouseEvent(event as MouseEvent);
+	}
+
+	private exportCanvasZip(canvas: Canvas): void {
+		const fileName = canvas.view.file.path.split("/").pop()?.replace(/\.canvas$/i, "") || "mindmap";
+		new CanvasZipExportModal(this.app, fileName, (name, folder) => {
+			void this.saveCanvasZip(canvas, name, folder);
+		}).open();
+	}
+
+	private async saveCanvasZip(canvas: Canvas, fileName: string, outputFolder: string): Promise<void> {
+		const safeName = fileName.replace(/\.zip$/i, "").replace(/[\\/:*?"<>|]/g, "-") || "mindmap";
+		try {
+			const result = await createCanvasZip(canvas.view.file.path, canvas.getData(), async (path) => {
+				const file = this.app.vault.getAbstractFileByPath(path);
+				return file instanceof TFile ? new Uint8Array(await this.app.vault.readBinary(file)) : null;
+			});
+			const folder = await this.ensureExportFolder(outputFolder);
+			let outputPath = `${folder ? `${folder}/` : ""}${safeName}.zip`;
+			let index = 2;
+			while (this.app.vault.getAbstractFileByPath(outputPath)) {
+				outputPath = `${folder ? `${folder}/` : ""}${safeName} ${index++}.zip`;
+			}
+			await this.app.vault.createBinary(outputPath, result.archive);
+			const missing = result.missingPaths.length ? ` ${result.missingPaths.length} missing attachment(s) skipped.` : "";
+			new Notice(`Canvas ZIP exported to ${outputPath}.${missing}`);
+		} catch (error) {
+			console.error("Cammvas Canvas ZIP export failed", error);
+			new Notice("Unable to export the canvas zip. Check the developer console for details.");
+		}
+	}
+
 	private updateLayoutButton(canvas = this.canvasApi.getActiveCanvas()): void {
 		if (!this.layoutBtnEl) return;
 		const enabled = !!canvas && this.isMindmapCanvas(canvas) && canvas.nodes.size > 0;
@@ -1846,7 +1923,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 		this.exportPdfBtnEl.setAttribute("aria-disabled", String(!enabled));
 		this.exportPdfBtnEl.setAttribute(
 			"aria-label",
-			enabled ? "Export as high-quality PDF" : "Export PDF (requires a non-empty mindmap)"
+			enabled ? "Export mindmap" : "Export mindmap (requires a non-empty mindmap)"
 		);
 	}
 

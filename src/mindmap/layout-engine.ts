@@ -68,7 +68,28 @@ export class LayoutEngine {
 			return;
 		}
 
-		const forest = buildForest(canvas, true);
+		this.layoutHorizontal(canvas, buildForest(canvas, true), skipAnimationNodeIds);
+	}
+
+	/** Reflow each affected visible tree once, including siblings of edited branches. */
+	layoutAffected(
+		canvas: Canvas,
+		nodeIds: Iterable<string>,
+		skipAnimationNodeIds: ReadonlySet<string> = new Set()
+	): void {
+		const ids = new Set(nodeIds);
+		const containsChange = (node: TreeNode): boolean =>
+			ids.has(node.canvasNode.id) || node.children.some(containsChange);
+		const roots = buildForest(canvas, true).filter(containsChange);
+		this.layoutHorizontal(canvas, roots, skipAnimationNodeIds, true);
+	}
+
+	private layoutHorizontal(
+		canvas: Canvas,
+		forest: TreeNode[],
+		skipAnimationNodeIds: ReadonlySet<string>,
+		scoped = false
+	): void {
 		if (forest.length === 0) return;
 
 		const positions = new Map<string, NodePosition>();
@@ -88,7 +109,7 @@ export class LayoutEngine {
 		}
 
 		this.applyPositions(canvas, positions, skipAnimationNodeIds);
-		updateAllEdgeSides(canvas, "horizontal");
+		updateAllEdgeSides(canvas, "horizontal", scoped ? new Set(positions.keys()) : undefined);
 	}
 
 	/** Arrange every tree top-down, with child branches spread horizontally. */

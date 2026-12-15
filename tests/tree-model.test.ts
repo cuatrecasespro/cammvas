@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { LayoutEngine } from "../src/mindmap/layout-engine";
 import type { Canvas, CanvasEdge, CanvasNode } from "../src/types/canvas-internal";
 import { buildForest, findTreeForNode, getDescendants, getNodeTitle } from "../src/mindmap/tree-model";
 
@@ -96,5 +97,35 @@ describe("getNodeTitle", () => {
 			height: 50,
 			file: "Projects/Meeting notes.md",
 		})).toBe("Meeting notes");
+	});
+});
+
+describe("LayoutEngine.layoutAffected", () => {
+	it("reflows from the affected root and preserves a manually arranged independent tree", () => {
+		const root = node("root", 0, 0);
+		const child = node("child", 250, 100);
+		const leaf = node("leaf", 500, 200);
+		const other = node("other", 900, 0);
+		const manual = node("manual", 900, 220);
+		const board = canvas([root, child, leaf, other, manual], [
+			[root, child], [child, leaf], [other, manual],
+		]);
+		const moved: string[] = [];
+		for (const item of board.nodes.values()) {
+			item.moveTo = (pos) => {
+				moved.push(item.id);
+				Object.assign(item, pos);
+			};
+		}
+		board.requestSave = () => undefined;
+		board.requestFrame = () => undefined;
+		const engine = new LayoutEngine({ animate: false });
+		engine.layoutAffected(board, [leaf.id, child.id]);
+		expect([child.x, child.y, leaf.x, leaf.y]).toEqual([180, 0, 360, 0]);
+		expect([manual.x, manual.y]).toEqual([900, 220]);
+		expect(moved).toEqual(["root", "child", "leaf"]);
+
+		engine.layout(board);
+		expect([manual.x, manual.y]).toEqual([1080, 0]);
 	});
 });

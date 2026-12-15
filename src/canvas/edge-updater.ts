@@ -57,8 +57,8 @@ export function computeEdgeSides(
  * to match the current positions of their connected nodes.
  * Only mutates edges whose sides actually changed.
  */
-export function updateAllEdgeSides(canvas: Canvas, orientation?: EdgeOrientation): void {
-	if (orientation) setEdgeOrientation(canvas, orientation);
+export function updateAllEdgeSides(canvas: Canvas, orientation?: EdgeOrientation, scope?: ReadonlySet<string>): void {
+	if (orientation && !scope) setEdgeOrientation(canvas, orientation);
 	const effectiveOrientation = orientation ?? canvasOrientations.get(canvas);
 	let changed = false;
 
@@ -67,6 +67,7 @@ export function updateAllEdgeSides(canvas: Canvas, orientation?: EdgeOrientation
 		const toNode = edge.to.node;
 
 		if (!fromNode || !toNode) continue;
+		if (scope && (!scope.has(fromNode.id) || !scope.has(toNode.id))) continue;
 
 		const { fromSide, toSide } = computeEdgeSides(fromNode, toNode, effectiveOrientation);
 
