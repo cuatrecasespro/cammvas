@@ -18,6 +18,7 @@ import { registerSubtreeDragHandler } from "./canvas/subtree-drag";
 import { registerDragReparent } from "./canvas/drag-reparent";
 import { registerGroupDragHandler } from "./canvas/group-drag";
 import { registerAutoLayoutOnMove } from "./canvas/auto-layout-on-move";
+import { registerNodeResizeHandler, syncWidthsAtSameDepth } from "./canvas/node-resize";
 import { createMindmapPdf } from "./export/pdf-export";
 import { PdfExportModal } from "./export/pdf-export-modal";
 import { createCanvasZip } from "./export/canvas-zip-export";
@@ -47,6 +48,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 	private cleanupDragReparentHandler: (() => void) | null = null;
 	private cleanupGroupDragHandler: (() => void) | null = null;
 	private cleanupAutoLayoutOnMoveHandler: (() => void) | null = null;
+	private cleanupNodeResizeHandler: (() => void) | null = null;
 	private autoResizeHandle: AutoResizeHandle | null = null;
 	private branchCollapseHandle: BranchCollapseHandle | null = null;
 	private interceptedCanvas: Canvas | null = null;
@@ -65,6 +67,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 	private pendingTimers = new Set<{ id: number; win: Window }>();
 	private pendingRafs = new Set<{ id: number; win: Window }>();
 	private pendingObservers: Set<MutationObserver> = new Set();
+	private editExitGeneration = 0;
 	/** Original canvas methods for unwrapping on cleanup. */
 	private origCanvasMethods: {
 		requestSave?: () => void;
@@ -227,7 +230,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 				canvas.removeEdge(edge);
 				this.canvasApi.invalidateEdgeIndex();
 
-				if (this.settings.autoLayoutOnEdit) this.layoutEngine.layoutChildren(canvas, parent.id);
+				if (this.settings.autoLayoutOnEdit) this.layoutEngine.layoutAffected(canvas, [parent.id]);
 				this.updateGroupBounds(canvas);
 				canvas.requestSave();
 			},
@@ -244,9 +247,11 @@ export default class CanvasMindMapPlugin extends Plugin {
 				if (!node) return false;
 				if (checking) return true;
 				const wasEditing = node.isEditing;
-				this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, node));
-				this.layoutEngine.layoutChildren(canvas, node.id);
-				this.updateGroupBounds(canvas);
+				this.preserveViewport(canvas, () => {
+					this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, node));
+					this.layoutEngine.layoutAffected(canvas, [node.id]);
+					this.updateGroupBounds(canvas);
+				});
 				if (wasEditing) node.startEditing();
 			},
 		});
@@ -261,9 +266,11 @@ export default class CanvasMindMapPlugin extends Plugin {
 				if (!this.isMindmapCanvas(canvas)) return false;
 				if (canvas.nodes.size === 0) return false;
 				if (checking) return true;
-				this.resizeNodes(canvas, Array.from(canvas.nodes.values()));
-				this.layoutEngine.layout(canvas);
-				this.updateGroupBounds(canvas);
+				this.preserveViewport(canvas, () => {
+					this.resizeNodes(canvas, Array.from(canvas.nodes.values()));
+					this.layoutEngine.layout(canvas);
+					this.updateGroupBounds(canvas);
+				});
 			},
 		});
 
@@ -557,6 +564,10 @@ export default class CanvasMindMapPlugin extends Plugin {
 			this.cleanupAutoLayoutOnMoveHandler();
 			this.cleanupAutoLayoutOnMoveHandler = null;
 		}
+		if (this.cleanupNodeResizeHandler) {
+			this.cleanupNodeResizeHandler();
+			this.cleanupNodeResizeHandler = null;
+		}
 		if (this.cleanupDragReparentHandler) {
 			this.cleanupDragReparentHandler();
 			this.cleanupDragReparentHandler = null;
@@ -654,6 +665,10 @@ export default class CanvasMindMapPlugin extends Plugin {
 		if (this.cleanupAutoLayoutOnMoveHandler) {
 			this.cleanupAutoLayoutOnMoveHandler();
 			this.cleanupAutoLayoutOnMoveHandler = null;
+		}
+		if (this.cleanupNodeResizeHandler) {
+			this.cleanupNodeResizeHandler();
+			this.cleanupNodeResizeHandler = null;
 		}
 		if (this.cleanupDragReparentHandler) {
 			this.cleanupDragReparentHandler();
@@ -765,12 +780,15 @@ export default class CanvasMindMapPlugin extends Plugin {
 			this.canvasApi,
 			() => this.settings.dragToReparent && this.isMindmapCanvas(canvas),
 			(nodes, newParent) => {
-				let changed = false;
+				const affected = new Set<string>();
 				for (const node of nodes) {
-					changed = this.nodeOps.reparent(canvas, node, newParent) || changed;
+					const previous = this.canvasApi.getParentNode(canvas, node);
+					if (!this.nodeOps.reparent(canvas, node, newParent)) continue;
+					if (previous) affected.add(previous.id);
+					affected.add(newParent.id);
 				}
-				if (!changed) return;
-				if (this.settings.autoLayoutOnReparent) this.layoutEngine.layout(canvas);
+				if (!affected.size) return;
+				if (this.settings.autoLayoutOnReparent) this.layoutEngine.layoutAffected(canvas, affected);
 				this.updateGroupBounds(canvas);
 				this.branchCollapseHandle?.refresh();
 			}
@@ -783,11 +801,38 @@ export default class CanvasMindMapPlugin extends Plugin {
 			this.canvasApi,
 			() => this.settings.autoLayoutOnEdit && this.isMindmapCanvas(canvas),
 			(parentIds) => {
-				for (const parentId of parentIds) {
-					this.layoutEngine.layoutChildren(canvas, parentId);
-				}
+				if (parentIds.size > 0) this.layoutEngine.layoutAffected(canvas, parentIds);
 				this.updateGroupBounds(canvas);
 				this.branchCollapseHandle?.refresh();
+			}
+		);
+
+		// Manual width/height changes alter wrapping and all downstream positions.
+		this.cleanupNodeResizeHandler = registerNodeResizeHandler(
+			canvas,
+			() => this.settings.autoLayoutOnEdit
+				&& this.isMindmapCanvas(canvas)
+				&& this.canvasApi.getActiveCanvas() === canvas,
+			({ nodes: resizedNodes, widthChangedNodeIds }) => {
+				const widthChangedNodes = resizedNodes.filter((node) => widthChangedNodeIds.has(node.id));
+				const affectedNodes = new Map(resizedNodes.map((node) => [node.id, node]));
+				for (const node of syncWidthsAtSameDepth(canvas, widthChangedNodes)) {
+					affectedNodes.set(node.id, node);
+				}
+				const skipAnimationNodeIds = new Set(canvas.nodes.keys());
+				this.preserveViewport(canvas, () => {
+					this.layoutEngine.layoutAffected(canvas, affectedNodes.keys(), skipAnimationNodeIds);
+				});
+				this.trackedRaf(canvas.wrapperEl.win, () => {
+					if (this.canvasApi.getActiveCanvas() !== canvas) return;
+					this.preserveViewport(canvas, () => {
+						this.resizeNodes(canvas, Array.from(affectedNodes.values()));
+						this.layoutEngine.layoutAffected(canvas, affectedNodes.keys(), skipAnimationNodeIds);
+					});
+					this.updateGroupBounds(canvas);
+					this.branchCollapseHandle?.refresh();
+					canvas.requestSave();
+				});
 			}
 		);
 
@@ -925,7 +970,9 @@ export default class CanvasMindMapPlugin extends Plugin {
 				maxHeight: this.settings.maxNodeHeight,
 			},
 			(canvas, editedNode) => {
+				const generation = ++this.editExitGeneration;
 				this.waitForPreview(editedNode, () => {
+					if (generation !== this.editExitGeneration) return;
 					// Guard: skip if canvas changed while waiting
 					if (this.canvasApi.getActiveCanvas() !== canvas) return;
 					const forest = buildForest(canvas);
@@ -933,21 +980,27 @@ export default class CanvasMindMapPlugin extends Plugin {
 					if (!treeNode) return;
 					let root = treeNode;
 					while (root.parent) root = root.parent;
-					this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, root.canvasNode));
-					if (this.settings.autoLayoutOnEdit) this.layoutEngine.layoutChildren(canvas, root.canvasNode.id);
-					this.updateGroupBounds(canvas);
+					this.preserveViewport(canvas, () => {
+						this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, root.canvasNode));
+						if (this.settings.autoLayoutOnEdit) this.layoutEngine.layoutAffected(canvas, [root.canvasNode.id]);
+						this.updateGroupBounds(canvas);
+					});
 				});
 			}
 		);
 		this.keyboardHandler.onBeforeLeaveNode = () => {
+			const generation = ++this.editExitGeneration;
 			this.autoResizeHandle?.finalizeNode();
 			const node = this.canvasApi.getSelectedNode(canvas);
 			if (node?.isEditing) {
 				this.waitForPreview(node, () => {
+					if (generation !== this.editExitGeneration) return;
 					// Guard: skip if canvas changed while waiting
 					if (this.canvasApi.getActiveCanvas() !== canvas) return;
-					this.resizeNodes(canvas, [node]);
-					this.finalizeEdit(canvas, node);
+					this.preserveViewport(canvas, () => {
+						this.resizeNodes(canvas, [node]);
+						this.finalizeEdit(canvas, node);
+					});
 				});
 			}
 		};
@@ -1195,19 +1248,30 @@ export default class CanvasMindMapPlugin extends Plugin {
 		}, 500);
 	}
 
+	/** Preserve the current canvas viewport while automatic resize/layout mutates nodes. */
+	private preserveViewport(canvas: Canvas, mutate: () => void): void {
+		const viewport = { x: canvas.x, y: canvas.y, tx: canvas.tx, ty: canvas.ty, zoom: canvas.zoom, tZoom: canvas.tZoom };
+		const restore = () => {
+			canvas.x = viewport.x;
+			canvas.y = viewport.y;
+			canvas.tx = viewport.tx;
+			canvas.ty = viewport.ty;
+			canvas.zoom = viewport.zoom;
+			canvas.tZoom = viewport.tZoom;
+			canvas.requestFrame();
+		};
+		mutate();
+		restore();
+		this.trackedRaf(canvas.wrapperEl.win, restore);
+	}
+
 	/**
 	 * Finalize an edit. By default, preserves manually arranged node positions.
 	 * When autoLayoutOnEdit is enabled, re-arranges the edited node's tree.
 	 */
 	private finalizeEdit(canvas: Canvas, node: CanvasNode): void {
 		if (this.settings.autoLayoutOnEdit) {
-			const forest = buildForest(canvas);
-			const treeNode = findTreeForNode(forest, node.id);
-			if (treeNode) {
-				let root = treeNode;
-				while (root.parent) root = root.parent;
-				this.layoutEngine.layoutChildren(canvas, root.canvasNode.id);
-			}
+			this.layoutEngine.layoutAffected(canvas, [node.id]);
 		}
 		this.updateGroupBounds(canvas);
 	}
@@ -1219,7 +1283,6 @@ export default class CanvasMindMapPlugin extends Plugin {
 	private resizeNodes(canvas: Canvas, nodes: import("./types/canvas-internal").CanvasNode[]): void {
 		const minH = this.settings.defaultNodeHeight;
 		const maxH = this.settings.maxNodeHeight;
-		const targetW = this.settings.defaultNodeWidth;
 		const BORDER = 2;
 		const SCALE = 1.2;
 		let changed = false;
@@ -1238,8 +1301,8 @@ export default class CanvasMindMapPlugin extends Plugin {
 						if (isHtmlElement(child)) contentH += child.offsetHeight;
 					}
 					targetH = Math.min(Math.max(Math.ceil(contentH * SCALE) + BORDER, minH), maxH);
-					if (targetH !== node.height || targetW !== node.width) {
-						node.moveAndResize({ x: node.x, y: node.y, width: targetW, height: targetH });
+					if (targetH !== node.height) {
+						node.moveAndResize({ x: node.x, y: node.y, width: node.width, height: targetH });
 						changed = true;
 					}
 					continue;
@@ -1249,11 +1312,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 			// Preview mode: measure via .markdown-preview-sizer children
 			const sizer = node.contentEl?.querySelector<HTMLElement>(".markdown-preview-sizer");
 			if (!sizer) {
-				// DOM not rendered (off-screen node) — apply width, collect for height retry
-				if (node.width !== targetW) {
-					node.moveAndResize({ x: node.x, y: node.y, width: targetW, height: node.height });
-					changed = true;
-				}
+				// DOM not rendered (off-screen node) — retry after layout.
 				if (node.text) unmeasurable.push(node);
 				continue;
 			}
@@ -1264,20 +1323,16 @@ export default class CanvasMindMapPlugin extends Plugin {
 			}
 
 			// If we measured 0 but the node has text, the DOM isn't rendered yet
-			// (off-screen virtualization). Apply width but skip height change.
+			// (off-screen virtualization). Skip height change until it renders.
 			if (contentH === 0 && node.text) {
-				if (node.width !== targetW) {
-					node.moveAndResize({ x: node.x, y: node.y, width: targetW, height: node.height });
-					changed = true;
-				}
 				unmeasurable.push(node);
 				continue;
 			}
 
 			targetH = Math.min(Math.max(Math.ceil(contentH * SCALE) + BORDER, minH), maxH);
-			if (targetH === node.height && targetW === node.width) continue;
+			if (targetH === node.height) continue;
 
-			node.moveAndResize({ x: node.x, y: node.y, width: targetW, height: targetH });
+			node.moveAndResize({ x: node.x, y: node.y, width: node.width, height: targetH });
 			changed = true;
 		}
 
@@ -1319,14 +1374,8 @@ export default class CanvasMindMapPlugin extends Plugin {
 	}
 
 	private finishInsertNode(canvas: Canvas, newNode: CanvasNode, nearNode: CanvasNode): void {
-		const forest = buildForest(canvas);
-		const treeNode = findTreeForNode(forest, nearNode.id);
-		if (treeNode) {
-			let root = treeNode;
-			while (root.parent) root = root.parent;
-			if (this.settings.autoLayout) {
-				this.layoutEngine.layoutChildren(canvas, root.canvasNode.id, new Set([newNode.id]));
-			}
+		if (this.settings.autoLayout) {
+			this.layoutEngine.layoutAffected(canvas, [nearNode.id], new Set([newNode.id]));
 		}
 		if (this.settings.autoColor && this.isMindmapCanvas(canvas)) {
 			this.branchColors.applyColors(canvas);
