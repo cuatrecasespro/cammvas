@@ -13,6 +13,7 @@ export interface MindMapSettings {
 	dragToReparent: boolean;
 	autoLayoutOnReparent: boolean;
 	autoLayoutOnEdit: boolean;
+	autoFitGroups: boolean;
 	enterCreatesSibling: boolean;
 	edgeLabelFontSize: number;
 	horizontalGap: number;
@@ -35,6 +36,7 @@ export const DEFAULT_SETTINGS: MindMapSettings = {
 	dragToReparent: true,
 	autoLayoutOnReparent: true,
 	autoLayoutOnEdit: false,
+	autoFitGroups: false,
 	enterCreatesSibling: true,
 	edgeLabelFontSize: 14,
 	horizontalGap: 80,
@@ -56,6 +58,7 @@ const BOOLEAN_SETTING_KEYS = [
 	"dragToReparent",
 	"autoLayoutOnReparent",
 	"autoLayoutOnEdit",
+	"autoFitGroups",
 	"enterCreatesSibling",
 	"defaultMindmapMode",
 	"mouseNavigation",
@@ -135,6 +138,7 @@ export class MindMapSettingTab extends PluginSettingTab {
 			{ name: "Drag to reparent", desc: Platform.isMobile ? "Long-press and drag a node onto another node to make it a child while preserving its branch" : "Drop a node onto another node to make it a child while preserving its branch", control: { type: "toggle", key: "dragToReparent" } },
 			{ name: "Auto-layout after reparent", desc: "Automatically arrange the subtree after dragging a node onto a new parent", control: { type: "toggle", key: "autoLayoutOnReparent" } },
 			{ name: "Auto-layout on manual edits", desc: "Also re-arrange the subtree after editing text, deleting, detaching, or manually moving a node — not just when Cammvas creates nodes", control: { type: "toggle", key: "autoLayoutOnEdit" } },
+			{ name: "Auto-fit groups", desc: "Resize group frames to fit their nodes after edits and drags; turn off to keep the size you set. Layout commands always fit the groups they affect", control: { type: "toggle", key: "autoFitGroups" } },
 			{ name: "Mind mapping Enter and Tab", desc: Platform.isMobile ? "Use Enter and Tab from a hardware keyboard to create sibling and child nodes" : "Enter creates a sibling while editing, Tab creates a child, and Shift+Enter inserts a new line", control: { type: "toggle", key: "enterCreatesSibling" } },
 			{ name: "Horizontal gap", desc: "Space between parent and child nodes (px)", control: positiveNumber("horizontalGap") },
 			{ name: "Vertical gap", desc: "Space between sibling nodes (px)", control: positiveNumber("verticalGap") },

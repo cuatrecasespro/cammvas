@@ -18,6 +18,7 @@ import { registerSubtreeDragHandler } from "./canvas/subtree-drag";
 import { registerDragReparent } from "./canvas/drag-reparent";
 import { registerGroupDragHandler } from "./canvas/group-drag";
 import { registerAutoLayoutOnMove } from "./canvas/auto-layout-on-move";
+import { fitGroupsToContent, GroupFitScope, registerGeometryChangeHandler } from "./canvas/group-bounds";
 import { createMindmapPdf } from "./export/pdf-export";
 import { PdfExportModal } from "./export/pdf-export-modal";
 import { createCanvasZip } from "./export/canvas-zip-export";
@@ -136,7 +137,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 				if (!this.isMindmapCanvas(canvas)) return false;
 				if (checking) return true;
 				this.layoutEngine.layout(canvas);
-				this.updateGroupBounds(canvas);
+				this.fitGroupBounds(canvas);
 			},
 		});
 
@@ -244,9 +245,10 @@ export default class CanvasMindMapPlugin extends Plugin {
 				if (!node) return false;
 				if (checking) return true;
 				const wasEditing = node.isEditing;
-				this.resizeNodes(canvas, this.collectSubtreeNodes(canvas, node));
+				const subtree = this.collectSubtreeNodes(canvas, node);
+				this.resizeNodes(canvas, subtree);
 				this.layoutEngine.layoutChildren(canvas, node.id);
-				this.updateGroupBounds(canvas);
+				this.fitGroupBounds(canvas, { nodeIds: subtree.map((item) => item.id) });
 				if (wasEditing) node.startEditing();
 			},
 		});
@@ -263,7 +265,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 				if (checking) return true;
 				this.resizeNodes(canvas, Array.from(canvas.nodes.values()));
 				this.layoutEngine.layout(canvas);
-				this.updateGroupBounds(canvas);
+				this.fitGroupBounds(canvas);
 			},
 		});
 
@@ -403,7 +405,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 							.setIcon("layout-grid")
 							.onClick(() => {
 								this.layoutEngine.layoutForest(canvas, node.id);
-								this.updateGroupBounds(canvas);
+								this.fitGroupBounds(canvas, { groupIds: [node.id] });
 							});
 					});
 				} else if (this.isMindmapCanvas(canvas)) {
@@ -799,11 +801,13 @@ export default class CanvasMindMapPlugin extends Plugin {
 		// Add persistent collapse controls to nodes that have descendants.
 		this.branchCollapseHandle = registerBranchCollapse(canvas, this.canvasApi);
 
-		// Update group bounds after any drag operation (deferred to let positions settle)
-		const onDragEnd = () => this.trackedRaf(canvas.wrapperEl.win, () => this.updateGroupBounds(canvas));
-		canvas.wrapperEl.addEventListener('pointerup', onDragEnd);
-		this.cleanupGroupBoundsHandler = () =>
-			canvas.wrapperEl.removeEventListener('pointerup', onDragEnd);
+		// Fit affected groups after a drag or resize. Plain clicks are ignored, and so
+		// are groups the user moved or resized directly.
+		this.cleanupGroupBoundsHandler = registerGeometryChangeHandler(
+			canvas,
+			() => this.settings.autoFitGroups,
+			(changedIds) => this.fitGroupBounds(canvas, { nodeIds: changedIds, excludeGroupIds: changedIds })
+		);
 
 		// Sync outline highlight when canvas selection changes (click or Escape)
 		const syncOutlineSelection = () => {
@@ -1062,7 +1066,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 				view.zoomPadding = this.settings.navigationZoomPadding;
 				view.onForestLayout = (c, groupId) => {
 					this.layoutEngine.layoutForest(c, groupId);
-					this.updateGroupBounds(c);
+					this.fitGroupBounds(c, { groupIds: [groupId] });
 				};
 				view.onNodeTextChange = (c, node, text) => {
 					node.setText(text);
@@ -1098,74 +1102,25 @@ export default class CanvasMindMapPlugin extends Plugin {
 		return result;
 	}
 
-	/**
-	 * Recalculate bounds for all groups to tightly fit their contained subtrees.
-	 * A root node belongs to a group if its center is inside the group's current bounds.
-	 */
+	/** Fit groups after an automatic change. Group frames stay manual unless the user opts in. */
 	updateGroupBounds(canvas: Canvas): void {
-		const PADDING = 20;
-		const groupIds = getGroupIds(canvas);
-		if (groupIds.size === 0) return;
+		if (this.settings.autoFitGroups) this.fitGroupBounds(canvas);
+	}
 
-		let changed = false;
+	/** Fit groups to their content. Explicit layout commands call this regardless of settings. */
+	private fitGroupBounds(canvas: Canvas, scope?: GroupFitScope): void {
+		const changed = fitGroupsToContent(
+			canvas,
+			(node) => this.collectSubtreeNodes(canvas, node),
+			scope
+		);
+		if (changed.length === 0) return;
 
-		for (const groupId of groupIds) {
-			const group = canvas.nodes.get(groupId);
-			if (!group) continue;
-
-			const gx = group.x;
-			const gy = group.y;
-			const gw = group.width;
-			const gh = group.height;
-
-			// Collect subtrees of all non-group nodes whose center is inside this group
-			const contained = new Set<import("./types/canvas-internal").CanvasNode>();
-			for (const node of canvas.nodes.values()) {
-				if (groupIds.has(node.id)) continue;
-				const cx = node.x + node.width / 2;
-				const cy = node.y + node.height / 2;
-				if (cx >= gx && cx <= gx + gw && cy >= gy && cy <= gy + gh) {
-					for (const n of this.collectSubtreeNodes(canvas, node)) {
-						contained.add(n);
-					}
-				}
-			}
-
-			// No nodes inside — leave group unchanged
-			if (contained.size === 0) continue;
-
-			// Compute bounding box
-			let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-			for (const node of contained) {
-				minX = Math.min(minX, node.x);
-				minY = Math.min(minY, node.y);
-				maxX = Math.max(maxX, node.x + node.width);
-				maxY = Math.max(maxY, node.y + node.height);
-			}
-
-			const newX = minX - PADDING;
-			const newY = minY - PADDING;
-			const newW = (maxX - minX) + PADDING * 2;
-			const newH = (maxY - minY) + PADDING * 2;
-
-			// Only resize if bounds actually changed
-			if (newX !== gx || newY !== gy || newW !== gw || newH !== gh) {
-				group.nodeEl?.addClass('mindmap-group-animating');
-				group.moveAndResize({ x: newX, y: newY, width: newW, height: newH });
-				changed = true;
-			}
-		}
-
-		if (changed) {
-			canvas.requestSave();
-			// Remove animation class after transition completes
-			this.trackedTimeout(canvas.wrapperEl.win, () => {
-				for (const groupId of groupIds) {
-					const group = canvas.nodes.get(groupId);
-					group?.nodeEl?.removeClass('mindmap-group-animating');
-				}
-			}, 260);
-		}
+		canvas.requestSave();
+		// Remove animation class after transition completes
+		this.trackedTimeout(canvas.wrapperEl.win, () => {
+			for (const group of changed) group.nodeEl?.removeClass("mindmap-group-animating");
+		}, 260);
 	}
 
 	/**
@@ -1618,7 +1573,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 			.setDisabled(!isMindmap)
 			.onClick(() => {
 				this.layoutEngine.layout(canvas);
-				this.updateGroupBounds(canvas);
+				this.fitGroupBounds(canvas);
 			}));
 		menu.addItem((item) => item
 			.setTitle("Export")
@@ -1706,7 +1661,7 @@ export default class CanvasMindMapPlugin extends Plugin {
 
 	private applyLayout(canvas: Canvas, orientation: LayoutOrientation): void {
 		this.layoutEngine.layout(canvas, new Set(), orientation);
-		this.updateGroupBounds(canvas);
+		this.fitGroupBounds(canvas);
 	}
 
 	private exportMindmapPdf(canvas: Canvas): void {
@@ -1924,7 +1879,9 @@ export default class CanvasMindMapPlugin extends Plugin {
 		// Finalize live sizing without triggering the normal root-level edit-exit layout.
 		this.autoResizeHandle?.finalizeNode();
 		this.layoutEngine.layoutChildren(canvas, node.id);
-		this.updateGroupBounds(canvas);
+		this.fitGroupBounds(canvas, {
+			nodeIds: this.collectSubtreeNodes(canvas, node).map((item) => item.id),
+		});
 		this.branchCollapseHandle?.refresh();
 	}
 

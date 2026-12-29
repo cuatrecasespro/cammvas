@@ -10,6 +10,7 @@ Open **Settings > Cammvas** to configure the plugin.
 |---------|-------------|:-------:|
 | Default mindmap mode | Whether canvases open in mindmap mode by default | On |
 | Auto-layout | Automatically arrange nodes after adding/deleting | On |
+| Auto-fit groups | Resize group frames to fit their nodes after edits and drags. Layout commands always fit the groups they affect | Off |
 | Auto-color branches | Assign distinct colors to top-level branches | On |
 | Arrow key navigation | Navigate selected nodes with plain arrow keys instead of moving cards | On |
 | Center node during arrow navigation | Always center the selected node instead of moving the viewport only when needed | Off |
